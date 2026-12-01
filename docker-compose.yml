@@ -26,7 +26,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: mtr-app:0.25.2
+    image: mtr-app:0.25.3
     container_name: mtr-app
     restart: unless-stopped
     # tini как PID 1: подбирает зомби от ffmpeg, корректно доносит SIGTERM.

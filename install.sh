@@ -21,7 +21,8 @@
 #
 # Флаги (всё необязательное — без флагов работает интерактивно):
 #   --mode docker|native      режим развёртывания
-#   --music PATH              каталог библиотеки   (MTR_MUSIC_DIR)
+#   --music PATH              каталог с музыкой, только чтение (MTR_MUSIC_DIR):
+#                             абсолютный путь к существующему каталогу; файлы не изменяются
 #   --data PATH               каталог состояния    (MTR_DATA_DIR)
 #   --app-dir PATH            куда положить код и venv
 #   --port N                  порт HTTP (по умолчанию 4533)
@@ -107,9 +108,9 @@ fi
 say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$c_bold$c_cyan" "$*" "$c_reset"; }
-ok()   { printf '  %s[ок]%s %s\n' "$c_grn" "$c_reset" "$*"; }
-warn() { printf '  %s[warn]%s %s\n' "$c_yel" "$c_reset" "$*"; }
-die()  { printf '\n%s[err]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
+ok()   { printf '  %s[ ок ]%s %s\n' "$c_grn" "$c_reset" "$*"; }
+warn() { printf '  %s[!]%s %s\n' "$c_yel" "$c_reset" "$*"; }
+die()  { printf '\n%s[ошибка]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -134,6 +135,49 @@ center() {
     [ "$cn_pad" -gt 0 ] || cn_pad=0
     printf '%*s%s' "$cn_pad" "" "$cn_text"
 }
+
+# --- пути ---------------------------------------------------------------------
+# Канонизируем путь: ~ раскрываем, //, /./ и /../ схлопываем, симлинки
+# разворачиваем (pwd -P). Каталог не создаём, не копируем и не меняем —
+# только читаем. $2=soft разрешает несуществующий последний компонент
+# (нужно для каталога состояния: при первой установке его ещё нет).
+abspath() {
+    ap_in=$1
+    case "$ap_in" in
+        "~")    ap_in=$HOME ;;
+        "~/"*)  ap_tail=${ap_in#\~}; ap_in=$HOME$ap_tail ;;
+        "")     return 1 ;;
+        /*)     : ;;
+        *)      return 1 ;;   # относительный путь: в Docker он считается от compose-файла
+    esac
+    if [ -d "$ap_in" ]; then
+        ( cd "$ap_in" 2>/dev/null && pwd -P ) && return 0
+        return 1
+    fi
+    [ "${2:-strict}" = soft ] || return 1
+    ap_base=$(basename "$ap_in")
+    ap_parent=$(dirname "$ap_in")
+    ap_parent=$(cd "$ap_parent" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s' "${ap_parent%/}" "$ap_base"
+}
+
+# $1 лежит внутри $2 (или совпадает)? Сравнение по каноническим путям.
+path_under() {
+    pu_a=$1 ; pu_b=$2
+    [ -n "$pu_a" ] && [ -n "$pu_b" ] || return 1
+    [ "$pu_a" = "$pu_b" ] && return 0
+    case "$pu_a" in
+        "${pu_b%/}"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Значение -> безопасное для sh-присваивания: пути с пробелами иначе рвут
+# state-файл и SysV-сервис (export MTR_MUSIC_DIR=/my music).
+shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Значение -> безопасное для systemd Environment="K=V".
+sdq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 # ============================================================================
 # Ввод
@@ -365,8 +409,19 @@ choose_music_dir() {
     done < "$VOL_FILE"
     [ -n "$md_default" ] || md_default="/"
 
+    printf '\n%s\n' "Подсказка: нужен каталог, где ЛЕЖИТ музыка (например /share/Music или /mnt/tank/media/music)."
+    printf '%s\n' "           MTR только читает его: файлы, теги и обложки рядом с треками не меняются,"
+    printf '%s\n' "           в Docker каталог монтируется как /music:ro. Путь абсолютный, пробелы допустимы."
+    printf '%s\n' "           Каталог должен существовать — установщик его не создаёт."
+
+    md_try=0
     while :; do
-        menu_choose "Каталог библиотеки музыки (MTR_MUSIC_DIR, в Docker монтируется :ro)" "$VOL_FILE" "$md_default"
+        md_try=$((md_try + 1))
+        # В режиме -y повторять вопрос некому: три неудачных круга — это ошибка, а не цикл.
+        if [ "$ASSUME_YES" = 1 ] && [ "$md_try" -gt 3 ]; then
+            die "каталог музыки не задан: укажите --music /путь/к/музыке (каталог должен существовать)"
+        fi
+        menu_choose "Каталог музыки (MTR_MUSIC_DIR; только чтение, файлы не изменяются)" "$VOL_FILE" "$md_default"
         case "$REPLY" in
             /*) : ;;
             *) printf '    нужен абсолютный путь\n'; continue ;;
@@ -375,7 +430,11 @@ choose_music_dir() {
             printf '    каталог не существует: %s\n' "$REPLY"
             continue
         fi
-        MUSIC_DIR=$REPLY
+        if ! md_norm=$(abspath "$REPLY"); then
+            printf '    не удалось разобрать путь: %s\n' "$REPLY"
+            continue
+        fi
+        MUSIC_DIR=$md_norm
         return 0
     done
 }
@@ -965,7 +1024,7 @@ write_systemd_unit() {
         printf 'Environment="PATH=/opt/bin:/opt/sbin:/usr/local/bin:/usr/bin:/bin"\n'
         printf 'Environment="PYTHONUNBUFFERED=1"\n'
         while IFS= read -r sl_line; do
-            printf 'Environment="%s"\n' "$sl_line"
+            printf 'Environment="%s"\n' "$(sdq "$sl_line")"
         done < /tmp/mtr-env.$$
         printf 'ExecStart=%s/run-server.sh\n' "$APP_DIR"
         printf 'Restart=on-failure\n'
@@ -1012,7 +1071,7 @@ write_sysv_service() {
         printf 'PATH=/opt/bin:/opt/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n'
         printf 'export PATH\n'
         while IFS= read -r sv_line; do
-            printf 'export %s\n' "$sv_line"
+            printf 'export %s\n' "$(shq "$sv_line")"
         done < /tmp/mtr-env.$$
         printf 'export PYTHONUNBUFFERED=1\n\n'
         printf 'start_service() {\n'
@@ -1147,9 +1206,9 @@ save_state() {
     cat > "$STATE_FILE" <<EOF
 # Состояние установки MTR Music Server. Файл создан install.sh, можно удалить.
 MTR_INSTALL_MODE=$MODE
-MTR_INSTALL_APP_DIR=$APP_DIR
-MTR_INSTALL_MUSIC_DIR=$MUSIC_DIR
-MTR_INSTALL_DATA_DIR=$DATA_DIR
+MTR_INSTALL_APP_DIR=$(shq "$APP_DIR")
+MTR_INSTALL_MUSIC_DIR=$(shq "$MUSIC_DIR")
+MTR_INSTALL_DATA_DIR=$(shq "$DATA_DIR")
 MTR_INSTALL_PORT=$PORT
 MTR_INSTALL_LOW_MEM=$LOW_MEM
 MTR_INSTALL_INIT=$INIT_TYPE
@@ -1205,7 +1264,7 @@ case "\$1" in
         echo "режим:     \$MODE"
         echo "код:       \$APP_DIR"
         echo "данные:    $DATA_DIR"
-        echo "музыка:    $MUSIC_DIR"
+        echo "музыка:    $MUSIC_DIR (только чтение)"
         echo "порт:      \$PORT"
         echo "лог:       \$LOG_FILE"
         ;;
@@ -1284,7 +1343,7 @@ report() {
     info "режим:      $MODE$( [ "$MODE" = native ] && printf ' (%s)' "$INIT_TYPE" )"
     info "код:        $APP_DIR"
     info "данные:     $DATA_DIR"
-    info "музыка:     $MUSIC_DIR"
+    info "музыка:     $MUSIC_DIR (только чтение)"
     info "порт:       $PORT"
     info "MTR_LOW_MEM=$LOW_MEM   RAM: ${RAM_MB} МБ   NAS: $NAS_NAME ($ARCH)"
     say ""
@@ -1337,7 +1396,7 @@ confirm_summary() {
     step "Итог"
     info "режим развёртывания: $MODE"
     info "код:                 $APP_DIR"
-    info "музыка:              $MUSIC_DIR"
+    info "музыка:              $MUSIC_DIR (только чтение)"
     info "данные:              $DATA_DIR"
     info "порт:                $PORT"
     info "MTR_LOW_MEM:         $LOW_MEM"
@@ -1484,6 +1543,23 @@ main() {
     if [ -z "${DATA_DIR:-}" ]; then
         choose_data_dir
     fi
+
+    # --- каталог музыки: только чтение -----------------------------------------
+    # Содержимое библиотеки установщик не копирует, не переименовывает и не
+    # удаляет — ни при установке, ни при чистой переустановке (wipe_data трогает
+    # только каталог состояния). Проверки ниже нужны ровно для этого.
+    md_norm=$(abspath "$MUSIC_DIR" 2>/dev/null) || die "каталог музыки: нужен существующий абсолютный путь, получено «$MUSIC_DIR» (например /share/Music)"
+    MUSIC_DIR=$md_norm
+    [ -n "$DATA_DIR" ] && dd_norm=$(abspath "$DATA_DIR" soft 2>/dev/null) && DATA_DIR=$dd_norm
+    if [ -n "$DATA_DIR" ] && [ "$MUSIC_DIR" = "$DATA_DIR" ]; then
+        die "каталог музыки и каталог состояния совпадают: $MUSIC_DIR — выберите для музыки отдельный каталог"
+    fi
+    if [ -n "$DATA_DIR" ] && path_under "$MUSIC_DIR" "$DATA_DIR"; then
+        die "каталог музыки $MUSIC_DIR лежит внутри каталога состояния $DATA_DIR — при чистой переустановке он был бы удалён. Укажите каталог вне $DATA_DIR."
+    fi
+    if [ -n "$DATA_DIR" ] && path_under "$DATA_DIR" "$MUSIC_DIR"; then
+        warn "каталог состояния $DATA_DIR лежит внутри каталога музыки — сканер увидит БД и обложки как треки"
+    fi
     if [ -z "${APP_DIR:-}" ]; then
         APP_DIR=$SRC_DIR
         if [ "$SCENARIO" = move ] && [ -n "$PREV_APP_DIR" ] && [ "$PREV_APP_DIR" = "$SRC_DIR" ]; then
@@ -1492,6 +1568,9 @@ main() {
     fi
     if [ "$APP_DIR" != "$SRC_DIR" ]; then
         sync_code "$SRC_DIR" "$APP_DIR"
+    fi
+    if path_under "$MUSIC_DIR" "$APP_DIR"; then
+        die "каталог музыки $MUSIC_DIR лежит внутри каталога кода $APP_DIR — выберите отдельный каталог"
     fi
 
     if [ -z "${PORT:-}" ]; then
@@ -1511,9 +1590,10 @@ main() {
         choose_mode
     fi
 
-    # --- защита от абсурдных комбинаций ------------------------------------
-    [ "$MUSIC_DIR" != "$DATA_DIR" ] || die "каталог музыки и каталог данных не должны совпадать"
-    [ -d "$MUSIC_DIR" ] || die "каталог музыки не существует: $MUSIC_DIR"
+    # Финальная проверка: путь уже канонизирован выше — убеждаемся, что каталог
+    # на месте и читается. Содержимое не трогаем.
+    [ -d "$MUSIC_DIR" ] || die "каталог музыки не найден: $MUSIC_DIR (нужен существующий абсолютный путь, например /share/Music)"
+    [ -r "$MUSIC_DIR" ] && [ -x "$MUSIC_DIR" ] || die "каталог музыки недоступен на чтение: $MUSIC_DIR (проверьте права на шар/том)"
 
     confirm_summary
 
