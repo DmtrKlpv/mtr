@@ -154,6 +154,10 @@ def music_dir(tmp_path: Path) -> Path:
 def settings(tmp_path: Path, music_dir: Path) -> Settings:
     """Конфиг, указывающий на временные БД и каталог музыки."""
     data_dir = tmp_path / "data"
+    # IPC-каталог (heartbeat/статус worker) изолируем во временном каталоге теста:
+    # иначе все тесты и параллельные прогоны делят один /dev/shm/mtr-ipc.
+    ipc_dir = tmp_path / "ipc"
+    ipc_dir.mkdir(parents=True, exist_ok=True)
     return Settings(
         music_dir=music_dir,
         data_dir=data_dir,
@@ -162,6 +166,7 @@ def settings(tmp_path: Path, music_dir: Path) -> Settings:
         covers_dir=data_dir / "covers",
         secret_key="test-secret-key-do-not-use-in-prod",
         secret_key_file=data_dir / "secret.key",
+        ipc_dir=ipc_dir,
     )
 
 

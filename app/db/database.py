@@ -64,9 +64,10 @@ class Database:
     работы приложения. Перед использованием обязателен `await connect()`.
     """
 
-    def __init__(self, path: Path, *, label: str) -> None:
+    def __init__(self, path: Path, *, label: str, cache_kib: int | None = None) -> None:
         self.path = Path(path)
         self.label = label
+        self._cache_kib = cache_kib
         self._conn: aiosqlite.Connection | None = None
         # Отдельное соединение только для чтения (WAL): чтения веба не стоят в очереди
         # за записями сканера в одном потоке aiosqlite.
@@ -107,11 +108,16 @@ class Database:
         # Таймаут ожидания блокировки на уровне SQLite (мс).
         await conn.execute("PRAGMA busy_timeout=5000")
         await conn.execute("PRAGMA temp_store=MEMORY")
+        if self._cache_kib:
+            await conn.execute(f"PRAGMA cache_size=-{int(self._cache_kib)}")
         if str(self.path) != ":memory:":
             reader = await aiosqlite.connect(self.path, isolation_level=None)
             reader.row_factory = aiosqlite.Row
             await reader.create_function("mtr_fold", 1, fold, deterministic=True)
             await reader.execute("PRAGMA busy_timeout=5000")
+            await reader.execute("PRAGMA temp_store=MEMORY")
+            if self._cache_kib:
+                await reader.execute(f"PRAGMA cache_size=-{int(self._cache_kib)}")
             await reader.execute("PRAGMA query_only=ON")
             self._reader_conn = reader
         logger.info("[%s] подключена база %s", self.label, self.path)

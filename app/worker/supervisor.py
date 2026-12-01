@@ -31,7 +31,7 @@ class WorkerSupervisor:
     def __init__(self, settings: Settings, *, python: str | None = None) -> None:
         self.settings = settings
         self.python = python or sys.executable
-        self.status_file = status_path(settings.data_dir)
+        self.status_file = status_path(settings.ipc_dir)
         self._proc: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task | None = None
         self._stopping = False
@@ -53,6 +53,9 @@ class WorkerSupervisor:
         s = self.settings
         env = os.environ.copy()
         env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        env["MTR_MUSIC_DIR"] = str(s.music_dir)
+        env["MTR_DATA_DIR"] = str(s.data_dir)
+        env["MTR_IPC_DIR"] = str(s.ipc_dir)
         env["MUSIC_DIR"] = str(s.music_dir)
         env["DATA_DIR"] = str(s.data_dir)
         env["USERS_DB"] = str(s.users_db)

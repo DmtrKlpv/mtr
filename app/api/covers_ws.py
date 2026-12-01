@@ -175,9 +175,8 @@ async def scan_progress(websocket: WebSocket) -> None:
 async def _progress_payload(ctx: AppContext) -> dict:
     """Собирает состояние: наблюдатель + последний скан из БД."""
     # Наблюдатель живёт в worker-процессе: его состояние берём из статуса worker-а.
-    from app.worker.ipc import read_status, status_path
 
-    status = read_status(status_path(ctx.settings.data_dir))
+    status = ctx.worker_status()
     watcher_view = status.get("watcher") or {}
     payload: dict = {
         "watcher": watcher_view.get("state", "disabled"),

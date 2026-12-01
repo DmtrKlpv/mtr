@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -107,13 +108,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # но фоновые задачи запускаем только когда он реально нужен.
     # Скан, наблюдатель и фаза обложек — в отдельном worker-процессе (см. app/worker).
     # Веб-процесс только ставит команды и читает статус.
-    from app.worker.ipc import ActivityStamp, stamp_path
-    from app.worker.supervisor import WorkerSupervisor
+    if settings.low_mem:
+        from app.worker.runtime import WorkerRuntime
 
-    app.state.activity = ActivityStamp(stamp_path(settings.data_dir))
-    supervisor = WorkerSupervisor(settings)
-    app.state.supervisor = supervisor
-    await supervisor.start()
+        app.state.activity = ctx.memory_channel
+        worker = WorkerRuntime(ctx, close_context=False)
+        worker.attach_activity()
+        app.state.worker_stop = asyncio.Event()
+        app.state.worker_task = asyncio.create_task(
+            worker.run(app.state.worker_stop), name="mtr-worker-inproc"
+        )
+    else:
+        from app.worker.ipc import ActivityStamp, stamp_path
+        from app.worker.supervisor import WorkerSupervisor
+
+        app.state.activity = ActivityStamp(stamp_path(settings.ipc_dir))
+        supervisor = WorkerSupervisor(settings)
+        app.state.supervisor = supervisor
+        await supervisor.start()
     # Проблема с ключом шифрования выглядит для клиента как код 40 —
     # показываем её в логе сразу, а не оставляем оператора гадать.
     await log_startup_warnings(ctx, secret=settings.secret_key)
@@ -121,7 +133,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await app.state.supervisor.stop()
+        if settings.low_mem:
+            app.state.worker_stop.set()
+            _, pending = await asyncio.wait({app.state.worker_task}, timeout=30)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            await app.state.supervisor.stop()
         await ctx.close()
         logger.info("сервер остановлен")
 
@@ -165,12 +184,29 @@ async def _subsonic_error_handler(request: Request, exc: SubsonicError) -> JSONR
 
 @app.get("/healthz", tags=["system"])
 async def healthz(request: Request) -> JSONResponse:
-    """Проверка живости: реально ли открыты обе базы."""
+    """Liveness-проба: отвечает из памяти процесса, без БД и без диска.
+
+    Docker HEALTHCHECK опрашивает этот путь по расписанию. Любой SQL-запрос или
+    чтение файла здесь будило бы диски NAS, поэтому глубокая проверка схемы
+    вынесена в /readyz и вызывается вручную.
+    """
+    ctx = getattr(request.app.state, "ctx", None)
+    if ctx is None:
+        return JSONResponse(status_code=503, content={"status": "starting"})
+    return JSONResponse({"status": "ok", "version": __version__})
+
+
+@app.get("/readyz", tags=["system"])
+async def readyz(request: Request) -> JSONResponse:
+    """Глубокая проверка: обе базы открыты и отвечают, версии схем читаются.
+
+    Не используется HEALTHCHECK: обращается к БД на диске. Для ручной диагностики.
+    """
     ctx: AppContext = request.app.state.ctx
     try:
         users_version = await ctx.users_db.get_user_version()
         music_version = await ctx.music_db.get_user_version()
-    except Exception as exc:  # noqa: BLE001 - healthcheck не должен падать
+    except Exception as exc:  # noqa: BLE001 - диагностика сообщает причину, а не падает
         return JSONResponse(
             status_code=503,
             content={"status": "error", "detail": str(exc)},

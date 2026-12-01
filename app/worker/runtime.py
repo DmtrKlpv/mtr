@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,10 @@ from app.worker.ipc import (
     HEARTBEAT_WRITE_SEC,
     SCAN_MODES,
     FileActivity,
+    WakeChannel,
     stamp_path,
     status_path,
+    wake_path,
     write_status,
 )
 
@@ -29,9 +32,11 @@ logger = logging.getLogger(__name__)
 # Пауза между проверками очереди команд и публикацией статуса, когда идёт работа
 # (скан, обложки, команды). Короткая, чтобы старт скана из интерфейса был быстрым.
 POLL_SEC = 0.5
-# Пауза в простое. Раньше было 0.5 с всегда: два запроса к БД и две записи
-# worker_status.json в секунду на NAS, даже без клиентов и без работы.
-IDLE_POLL_SEC = 3.0
+# Пауза в простое — это не опрос БД, а ожидание байта из канала пробуждения.
+# Срок ограничен периодом heartbeat: статус всё равно надо освежать, иначе веб
+# сочтёт worker мёртвым. БД в простое не читается вовсе.
+IDLE_WAIT_SEC = HEARTBEAT_WRITE_SEC
+
 # `rebuild` сбрасывает кеш там, где в папке есть картинка; выполняется в фазе обложек.
 COVER_MODES = ("incremental", "full", "rebuild")
 # Сколько ждать завершения скана при остановке worker-а.
@@ -45,20 +50,30 @@ class WorkerRuntime:
         *,
         status_file: Path | None = None,
         poll_sec: float = POLL_SEC,
-        idle_poll_sec: float = IDLE_POLL_SEC,
+        idle_wait_sec: float = IDLE_WAIT_SEC,
+        close_context: bool = True,
     ) -> None:
         self.ctx = ctx
+        self._close_context = close_context
         self.status_file = Path(status_file) if status_file else status_path(
-            ctx.settings.data_dir
+            ctx.settings.ipc_dir
         )
         self.poll_sec = poll_sec
-        self.idle_poll_sec = idle_poll_sec
+        self.idle_wait_sec = idle_wait_sec
+        # Канал пробуждения: веб кладёт в него байт, когда ставит команду в очередь.
+        self._wake = WakeChannel(wake_path(ctx.settings.ipc_dir))
         # Последний записанный статус (без heartbeat) и время его записи.
         self._last_status_sig: str | None = None
         self._last_status_at: float = float("-inf")
         self._scan_task: asyncio.Task | None = None
         self._scan_tasks: set[asyncio.Task] = set()
-        self._activity = FileActivity(stamp_path(ctx.settings.data_dir))
+        self._activity = (
+            ctx.memory_channel
+            if ctx.memory_channel is not None
+            else FileActivity(stamp_path(ctx.settings.ipc_dir))
+        )
+        # Отдельный поток: heartbeat не должен ждать зависших чтений парсера в общем пуле.
+        self._status_io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-status")
 
     # Фоновая фаза обложек: активность и параметры из настроек
     def attach_activity(self) -> None:
@@ -173,7 +188,25 @@ class WorkerRuntime:
         return watcher is not None and watcher.pending > 0
 
     def _next_delay(self, busy: bool) -> float:
-        return self.poll_sec if busy else self.idle_poll_sec
+        return self.poll_sec if busy else self.idle_wait_sec
+
+    async def _pause(self, busy: bool, stop: asyncio.Event) -> None:
+        """Пауза между проходами цикла.
+
+        В работе — короткий таймер, чтобы команды ловились быстро. В простое — ожидание
+        байта из канала пробуждения: очередь команд в БД не читается, диски не просыпаются.
+        Просыпание по таймауту (или недоступный канал) — это просто очередное обновление
+        heartbeat на tmpfs, без единого обращения к диску.
+        """
+        delay = self._next_delay(busy)
+        if busy:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            return
+        if await self._wake.wait(delay, stop):
+            logger.debug("worker: пробуждение по каналу IPC")
 
     async def publish_status(self) -> bool:
         """Пишет статус, если он изменился или пора обновить heartbeat.
@@ -197,7 +230,12 @@ class WorkerRuntime:
         if signature == self._last_status_sig and not heartbeat_due:
             return False
         # Файловая запись — блокирующая; на NAS она может занять заметное время.
-        await asyncio.to_thread(write_status, self.status_file, payload)
+        if self.ctx.memory_channel is not None:
+            self.ctx.memory_channel.publish(payload)
+        else:
+            await asyncio.get_running_loop().run_in_executor(
+                self._status_io, write_status, self.status_file, payload
+            )
         self._last_status_sig = signature
         self._last_status_at = now
         return True
@@ -206,6 +244,8 @@ class WorkerRuntime:
     async def run(self, stop: asyncio.Event, *, parent_pid: int | None = None) -> None:
         """Основной цикл. Выходит по stop или когда родитель (веб) исчез."""
         await self.apply_settings()
+        # Канал открываем один раз: дальше простой — это чтение из FIFO, а не опрос БД.
+        self._wake.open()
         while not stop.is_set():
             if parent_pid is not None and os.getppid() != parent_pid:
                 logger.warning("worker: родительский процесс исчез — завершаюсь")
@@ -217,18 +257,17 @@ class WorkerRuntime:
                 busy = handled > 0 or self._is_busy()
             except Exception:  # noqa: BLE001 - цикл переживает разовые сбои БД/диска
                 logger.exception("worker: сбой цикла")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=self._next_delay(busy))
-            except asyncio.TimeoutError:
-                pass
+            await self._pause(busy, stop)
         await self.shutdown()
 
     async def shutdown(self) -> None:
+        self._wake.close()
         self.ctx.scanner.cancel()
         self.ctx.cover_pass.cancel_nowait()
         if self._scan_task is not None:
             await asyncio.wait({self._scan_task}, timeout=SHUTDOWN_GRACE_SEC)
         if self.ctx.watcher is not None:
             await self.ctx.watcher.stop()
-        await self.ctx.close()
+        if self._close_context:
+            await self.ctx.close()
         logger.info("worker: остановлен")

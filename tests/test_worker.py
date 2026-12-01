@@ -96,7 +96,7 @@ async def test_web_refuses_scan_without_worker(web):
     client, app = web
     csrf = await login_admin(client)
     # Файла статуса нет: worker не запущен — веб не ставит команду и отвечает 503.
-    status_file = status_path(app.state.ctx.settings.data_dir)
+    status_file = status_path(app.state.ctx.settings.ipc_dir)
     if status_file.exists():
         status_file.unlink()
     r = await client.post("/api/web/scan?mode=full", headers={"X-CSRF-Token": csrf})
@@ -109,7 +109,7 @@ async def test_web_queues_scan_when_worker_alive(web):
     client, app = web
     csrf = await login_admin(client)
     ctx = app.state.ctx
-    ipc.write_status(status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     r = await client.post("/api/web/scan?mode=incremental", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 202, r.text
     row = await ctx.music_db.fetch_one("SELECT kind, payload FROM worker_commands ORDER BY id DESC LIMIT 1")

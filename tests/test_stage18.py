@@ -65,7 +65,7 @@ async def test_album_payload_has_ids_for_covers_and_artist_link(web):
     p = make_mp3(music / "al" / "t.mp3", seconds=0.2)
     tag_mp3(p, title="T", artist="The Band", album="Alb")
 
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     from app.worker.runtime import WorkerRuntime
     await ipc.enqueue(ctx.music_db, "scan", {"mode": "full"})
     runtime = WorkerRuntime(ctx, poll_sec=0.01)
@@ -110,7 +110,7 @@ async def test_cover_warm_queues_worker_command(web):
     client, app = web
     csrf = await login_admin(client)
     ctx = app.state.ctx
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     r = await client.post("/api/web/covers/warm", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 202, r.text
     row = await ctx.music_db.fetch_one(

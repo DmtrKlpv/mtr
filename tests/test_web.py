@@ -357,7 +357,7 @@ async def test_scan_endpoint(web):
     csrf = await login_admin(client)
     ctx = app.state.ctx
     # Worker «жив»: свежий heartbeat. Без него веб отвечает 503 (см. test_worker).
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     response = await client.post(
         "/api/web/scan?mode=full", headers={"X-CSRF-Token": csrf}
     )
@@ -385,7 +385,7 @@ async def test_scan_status_reports_queued_command(web):
     ctx = app.state.ctx
 
     # Worker жив (heartbeat свежий), но команду ещё не забрал.
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     await ipc.enqueue(ctx.music_db, "scan", {"mode": "incremental"})
 
     data = (await client.get("/api/web/scan/status")).json()["data"]

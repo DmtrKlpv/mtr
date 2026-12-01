@@ -28,6 +28,7 @@ from app.web.sessions import SessionRepository
 from app.scanner.library_scanner import Scanner
 from app.scanner.state import ScanState
 from app.scanner.watcher import LibraryWatcher
+from app.worker.ipc import MemoryChannel, read_status, status_path
 from app.security.crypto import PasswordCipher, load_or_create_secret
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class AppContext:
     scan_state: ScanState
     cover_pass: CoverPass
     watcher: LibraryWatcher | None = None
+    memory_channel: MemoryChannel | None = None
 
     @classmethod
     async def create(cls, settings: Settings | None = None) -> "AppContext":
@@ -65,8 +67,8 @@ class AppContext:
 
         # Два независимых соединения — по одному на базу. Между ними
         # никогда не выполняется общий SQL-запрос.
-        users_db = Database(settings.users_db, label="users")
-        music_db = Database(settings.music_db, label="music")
+        users_db = Database(settings.users_db, label="users", cache_kib=settings.sqlite_cache_kib)
+        music_db = Database(settings.music_db, label="music", cache_kib=settings.sqlite_cache_kib)
 
         await init_databases(users_db, music_db)
 
@@ -146,7 +148,13 @@ class AppContext:
             scan_state=scan_state,
             cover_pass=cover_pass,
             watcher=watcher,
+            memory_channel=MemoryChannel() if settings.low_mem else None,
         )
+
+    def worker_status(self) -> dict:
+        if self.memory_channel is not None:
+            return self.memory_channel.read()
+        return read_status(status_path(self.settings.ipc_dir))
 
     async def close(self) -> None:
         """Останавливает фоновые задачи и закрывает обе базы."""

@@ -1,57 +1,81 @@
-# MTR Music Server — запуск без .env
+# =====================================================================
+# MTR Music Server — Docker / Compose
 #
-# Пути указаны явно, здесь. Никаких переменных, которые нужно где-то объявлять:
-# docker compose подставит именно то, что написано ниже, и не сможет молча
-# создать пустой анонимный том из-за незаданной переменной.
+# Запуск без обязательного .env: `docker compose up -d` работает из коробки.
+# Значения ниже — обычные подстановки с дефолтами, поэтому переменные
+# окружения хоста (или .env рядом с файлом) при желании их переопределяют:
 #
-# Меняете библиотеку или каталог состояния — правите эти две строки.
+#   MTR_HOST_MUSIC_DIR  путь к библиотеке НА ХОСТЕ   (по умолчанию QNAP-путь)
+#   MTR_HOST_DATA_DIR   путь к состоянию НА ХОСТЕ    (БД, secret.key, обложки)
+#   MTR_PORT            порт, опубликованный на хост (внутри контейнера 4533)
+#   MTR_LOW_MEM         1 — экономный режим (worker в процессе веба, кэш SQLite)
 #
-# Все прочие параметры (интервал скана, лимит транскодирования, наблюдение за
-# каталогом, уровень логов) задаются в веб-интерфейсе: Настройки → Сервер.
-# Они хранятся в базе и переживают пересоздание контейнера.
+# Внутри контейнера пути фиксированы (/music, /data) — их не меняют.
+# Переменные MTR_MUSIC_DIR / MTR_DATA_DIR / MTR_IPC_DIR / MTR_LOW_MEM читает
+# само приложение (app/config.py), они же заданы в блоке environment.
 #
-# Администратор создаётся на странице первого запуска, пароль нигде в файлах
-# не хранится.
+# Установщик install.sh генерирует docker-compose.override.yml с выбранными
+# путями и портом, не изменяя этот файл.
+#
+# Служебные файлы (heartbeat, статус worker, метка активности) живут только
+# в /dev/shm — это tmpfs внутри контейнера, диск хоста не затрагивается.
+# =====================================================================
 
 services:
   mtr:
     build:
       context: .
       dockerfile: Dockerfile
-    image: mtr-app:0.24.13
+    image: mtr-app:0.25.1
     container_name: mtr-app
     restart: unless-stopped
-    # Ротация логов: без лимита json-file растёт бесконечно и держит диск в работе.
-    # Максимум ~30 МБ на контейнер (3 файла по 10 МБ), старые записи удаляются.
+    # tini как PID 1: подбирает зомби от ffmpeg, корректно доносит SIGTERM.
+    init: true
+    # uvicorn останавливается по SIGINT; даём время закрыть БД и воркер.
+    stop_grace_period: 30s
+
+    # Ротация логов: без лимита json-file растёт бесконечно и держит диск
+    # в работе. Максимум ~30 МБ на контейнер (3 файла по 10 МБ).
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
     ports:
-      - "4533:4533"
+      # Хост-порт меняется переменной MTR_PORT, внутренний всегда 4533.
+      - "${MTR_PORT:-4533}:4533"
+
+    environment:
+      MTR_MUSIC_DIR: /music
+      MTR_DATA_DIR: /data
+      # tmpfs: heartbeat/статус не должны будить спящие диски NAS.
+      MTR_IPC_DIR: /dev/shm/mtr-ipc
+      MTR_PORT: "4533"
+      MTR_LOW_MEM: "${MTR_LOW_MEM:-0}"
+
     volumes:
       # Библиотека. Только чтение (:ro): сервер в музыку не пишет.
-      - /share/CACHEDEV1_DATA/Multimedia/Music:/music:ro
-      # Состояние: обе базы, ключ шифрования, кэш обложек.
-      - /share/CACHEDEV1_DATA/Container/mtr-data:/data
+      # Остальные варианты путей — в комментариях ниже или через MTR_HOST_*.
+      - "${MTR_HOST_MUSIC_DIR:-/share/CACHEDEV1_DATA/Multimedia/Music}:/music:ro"
+      # Состояние: обе БД SQLite, ключ шифрования, кэш обложек.
+      - "${MTR_HOST_DATA_DIR:-/share/CACHEDEV1_DATA/Container/mtr-data}:/data"
       #
-      # Другие варианты путей (раскомментируйте нужную пару и закомментируйте верхнюю):
+      #   Synology:      MTR_HOST_MUSIC_DIR=/volume1/music
+      #                  MTR_HOST_DATA_DIR=/volume1/docker/mtr-data
+      #   TrueNAS SCALE: MTR_HOST_MUSIC_DIR=/mnt/tank/media/music
+      #                  MTR_HOST_DATA_DIR=/mnt/tank/apps/mtr-data
+      #   OMV/Unraid:    MTR_HOST_MUSIC_DIR=/srv/music  или /mnt/user/music
+      #   Windows (Docker Desktop): D:/music, D:/data
       #
-      #   Docker Desktop на Windows:
-      #   - D:/music_temp:/music:ro
-      #   - D:/data:/data
-      #
-      #   Linux/NAS:
-      #   - /mnt/music:/music:ro
-      #   - /mnt/mtr-data:/data
-      #
-      #   Synology (стандартный том):
-      #   - /volume1/music:/music:ro
-      #   - /volume1/docker/mtr-data:/data
-      #
-      # Важно: путь слева — на хосте (до двоеточия), справа — внутри контейнера.
-      # Менять /music и /data внутри контейнера не нужно.
+      # Важно: слева — путь на хосте (до двоеточия), справа — внутри
+      # контейнера. Менять /music и /data внутри контейнера не нужно.
+
+    # Служебный IPC-каталог в RAM. Диски хоста не затрагиваются даже если
+    # /dev/shm хоста смонтирован на медленный массив.
+    tmpfs:
+      - /dev/shm:rw,noexec,nosuid,size=64m
+
     # Ключ шифрования создаётся автоматически в /data/secret.key и переживает
-    # пересоздание контейнера. Задавать его вручную не нужно и не рекомендуется:
-    # смена ключа делает сохранённые пароли нечитаемыми.
+    # пересоздание контейнера. Задавать вручную не нужно: смена ключа делает
+    # сохранённые пароли нечитаемыми.

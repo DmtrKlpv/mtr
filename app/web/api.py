@@ -39,7 +39,7 @@ from app.web.deps import (
 from app.web.sessions import SessionRecord
 from app.playlists.import_jobs import ImportJobs, run_import
 from app.scanner.state import ScanState
-from app.worker.ipc import enqueue, read_status, status_path, worker_alive
+from app.worker.ipc import enqueue, worker_alive
 
 # Фаза обложек до первого статуса worker-а: ничего не делает.
 IDLE_COVERS = {
@@ -386,7 +386,7 @@ async def record_play_event(
 
 async def _no_worker(ctx: AppContext) -> JSONResponse | None:
     """Возвращает ответ 503, если worker-процесс не отвечает. Иначе None."""
-    status = read_status(status_path(ctx.settings.data_dir))
+    status = ctx.worker_status()
     if worker_alive(status):
         return None
     return _fail(
@@ -412,10 +412,10 @@ async def trigger_scan(
     unavailable = await _no_worker(ctx)
     if unavailable is not None:
         return unavailable
-    status = read_status(status_path(ctx.settings.data_dir))
+    status = ctx.worker_status()
     if (status.get("scan") or {}).get("status") == "running":
         return _fail("Сканирование уже выполняется", 409)
-    await enqueue(ctx.music_db, "scan", {"mode": mode})
+    await enqueue(ctx.music_db, "scan", {"mode": mode}, ipc_dir=ctx.settings.ipc_dir)
     return _ok({"started": True, "mode": mode, "queued": True}, status_code=202)
 
 
@@ -428,7 +428,7 @@ async def scan_status(
 
     Плюс последний завершённый проход из БД: после перезапуска контейнера история остаётся.
     """
-    status = read_status(status_path(ctx.settings.data_dir))
+    status = ctx.worker_status()
     alive = worker_alive(status)
     # Команда скана могла быть поставлена в очередь, но ещё не подхвачена
     # worker-ом: в простое он просыпается раз в 3 с (IDLE_POLL_SEC). Без этого
@@ -820,7 +820,7 @@ async def warm_covers(
     unavailable = await _no_worker(ctx)
     if unavailable is not None:
         return unavailable
-    await enqueue(ctx.music_db, "covers", {"mode": "incremental"})
+    await enqueue(ctx.music_db, "covers", {"mode": "incremental"}, ipc_dir=ctx.settings.ipc_dir)
     return _ok({"queued": True}, status_code=202)
 
 
@@ -841,7 +841,7 @@ async def rebuild_covers_from_folders(
     unavailable = await _no_worker(ctx)
     if unavailable is not None:
         return unavailable
-    await enqueue(ctx.music_db, "covers", {"mode": "rebuild"})
+    await enqueue(ctx.music_db, "covers", {"mode": "rebuild"}, ipc_dir=ctx.settings.ipc_dir)
     return _ok({"queued": True}, status_code=202)
 
 
@@ -1241,7 +1241,7 @@ async def _refresh_runtime_settings(ctx: AppContext) -> None:
     await apply_runtime_settings(ctx)
 
     # Наблюдатель и фаза обложек живут в worker-процессе: сообщаем ему, что настройки изменились.
-    await enqueue(ctx.music_db, "reload")
+    await enqueue(ctx.music_db, "reload", ipc_dir=ctx.settings.ipc_dir)
 
 
 # Пользовательские предпочтения (доступны всем авторизованным)

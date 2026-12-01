@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 # Окно склейки событий. Копирование альбома даёт десятки событий за секунды.
 DEBOUNCE_MS = 2000
+# Период страхового скана, если watchfiles недоступен (например, Rust-модуль не собрался).
+FALLBACK_SCAN_SEC = 300
 # Сколько ждать, прежде чем сбросить накопленную очередь одним сканом.
 FLUSH_DELAY_SEC = 2.0
 # Потолок очереди: при массовой копии лучше полный скан, чем тысячи путей.
@@ -214,8 +216,9 @@ class LibraryWatcher:
         try:
             import watchfiles
         except ImportError:
-            logger.error("watchfiles не установлен — наблюдение отключено")
-            self._state = "error: watchfiles not installed"
+            logger.warning("watchfiles недоступен — переход на периодический скан раз в %s с", FALLBACK_SCAN_SEC)
+            self._state = "fallback: periodic scan"
+            await self._fallback_loop()
             return
 
         try:
@@ -237,7 +240,19 @@ class LibraryWatcher:
             raise
         except Exception as exc:  # noqa: BLE001 - наблюдатель не должен ронять сервер
             logger.exception("ошибка наблюдателя: %s", exc)
-            self._state = f"error: {exc}"
+            self._state = f"error: {exc}; periodic scan"
+            await self._fallback_loop()
+
+    async def _fallback_loop(self) -> None:
+        """Без watchfiles библиотеку проверяет периодический инкрементальный скан."""
+        if self._scan_interval > 0:
+            return
+        while not self._stop.is_set():
+            await asyncio.sleep(FALLBACK_SCAN_SEC)
+            try:
+                self._last_result = await self._scanner.scan(mode="incremental")
+            except Exception:  # noqa: BLE001 - страховочный скан не должен молча умирать
+                logger.exception("страховочный скан завершился ошибкой")
 
     async def _flush_loop(self) -> None:
         """Раз в FLUSH_DELAY_SEC забирает очередь и запускает точечный скан."""

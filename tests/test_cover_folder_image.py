@@ -392,7 +392,7 @@ async def test_rebuild_endpoint_queues_worker_command(web):  # noqa: F811
     client, app = web
     csrf = await login_admin(client)
     ctx = app.state.ctx
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
 
     r = await client.post(
         "/api/web/covers/rebuild-from-folders", headers={"X-CSRF-Token": csrf}
@@ -416,7 +416,7 @@ async def test_status_reports_queued_covers(web):  # noqa: F811
     client, app = web
     await login_admin(client)
     ctx = app.state.ctx
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     await ipc.enqueue(ctx.music_db, "covers", {"mode": "rebuild"})
 
     data = (await client.get("/api/web/scan/status")).json()["data"]

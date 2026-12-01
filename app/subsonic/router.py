@@ -175,7 +175,7 @@ async def start_scan(
     # Скан идёт в worker-процессе: ставим команду и отвечаем сразу.
     from app.worker.ipc import enqueue
 
-    await enqueue(ctx.music_db, "scan", {"mode": mode})
+    await enqueue(ctx.music_db, "scan", {"mode": mode}, ipc_dir=ctx.settings.ipc_dir)
     count = await ctx.tracks.count_tracks()
     return ok_response(
         {

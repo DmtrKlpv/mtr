@@ -29,6 +29,7 @@ EXCLUDED_PREFIXES: tuple[str, ...] = (
     "/rest/stream",
     "/static/",
     "/healthz",
+    "/readyz",
 )
 
 

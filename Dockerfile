@@ -14,8 +14,11 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONPATH=/app \
-    MUSIC_DIR=/music \
-    DATA_DIR=/data \
+    MTR_MUSIC_DIR=/music \
+    MTR_DATA_DIR=/data \
+    MTR_IPC_DIR=/dev/shm/mtr-ipc \
+    MTR_PORT=4533 \
+    MTR_LOW_MEM=0 \
     MTR_LOG_LEVEL=INFO
 
 # ffmpeg нужен аудиоядру. Один слой с очисткой apt-списков.
@@ -50,9 +53,10 @@ RUN test -f app/db/database.py && python -c "import app.db.database, app.bootstr
 COPY --chown=1000:1000 scripts ./scripts
 
 # Каталог состояния: обе БД, ключ шифрования, кэш обложек.
-RUN mkdir -p /data/covers /music \
+# /dev/shm/mtr-ipc создаётся в RAM при старте (app/config.py), на диск не попадает.
+RUN mkdir -p /data/covers /music /dev/shm/mtr-ipc \
  && useradd --create-home --uid 1000 --user-group mtr \
- && chown -R mtr:mtr /data
+ && chown -R mtr:mtr /data /dev/shm/mtr-ipc
 
 USER mtr
 
@@ -61,14 +65,9 @@ VOLUME ["/music", "/data"]
 
 # HEALTHCHECK в exec-форме одной строкой: точка с запятой внутри CMD
 # превращала предыдущую версию в нерабочую конструкцию.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:4533/healthz', timeout=3).status == 200 else 1)"]
+HEALTHCHECK --interval=10m --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import os,urllib.request,sys; port=os.environ.get('MTR_PORT','4533'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/healthz' % port, timeout=3).status == 200 else 1)"]
 
-# --loop auto и --http auto оставлены намеренно: uvicorn сам выберет
-# uvloop/httptools там, где они установлены, и откатится на asyncio/h11
-# там, где их нет.
-# --no-access-log: uvicorn иначе пишет строку на каждый HTTP-запрос, включая
-# проверку /healthz каждые 30 с и ping клиентов. Это основной постоянный поток
-# записи в docker logs. Ошибки и предупреждения приложения пишутся как раньше.
-# Чтобы снова видеть запросы, уберите флаг.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "4533", "--loop", "auto", "--http", "auto", "--no-access-log"]
+# Порт и остальные настройки читаются из окружения (app/config.py), поэтому CMD не меняется
+# при смене порта. Один процесс uvicorn: приложение рассчитано на одного исполнителя.
+CMD ["python", "-m", "app.server"]

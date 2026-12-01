@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -64,6 +65,31 @@ SCAN_BATCH = 100
 MAX_API_ERRORS = 20
 
 ProgressCallback = Callable[[dict[str, object]], Awaitable[None] | None]
+
+
+# Отдельный демон-поток на файл: зависший разбор не занимает слот общего пула asyncio.
+async def _parse_in_daemon_thread(path: str):
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+
+    def settle(result, error):
+        if future.done():
+            return
+        if error is None:
+            future.set_result(result)
+        else:
+            future.set_exception(error)
+
+    def run():
+        try:
+            outcome = (parse_track(path), None)
+        except BaseException as exc:  # noqa: BLE001 - исключение передаётся в await
+            outcome = (None, exc)
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle, *outcome)
+
+    threading.Thread(target=run, name="parse-track", daemon=True).start()
+    return await future
 
 
 @dataclass(slots=True)
@@ -496,7 +522,7 @@ class Scanner:
             # Предел на один файл: поток по таймауту не убить, но слот
             # освобождается и скан идёт дальше, а файл попадает в ошибки.
             meta = await asyncio.wait_for(
-                asyncio.to_thread(parse_track, path),
+                _parse_in_daemon_thread(path),
                 timeout=self._parse_timeout_sec,
             )
         except asyncio.TimeoutError:

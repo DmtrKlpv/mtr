@@ -53,7 +53,34 @@ async def client(settings: Settings, monkeypatch) -> AsyncIterator[httpx.AsyncCl
 
 
 async def test_healthz_ok(client: httpx.AsyncClient):
+    """Liveness-проба: ответ из памяти процесса, без схемы и без обращения к БД."""
     response = await client.get("/healthz")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["version"] == __version__
+    assert "schema" not in body
+
+
+async def test_healthz_does_not_query_databases(
+    client: httpx.AsyncClient, monkeypatch
+):
+    """Docker опрашивает /healthz постоянно — ни одного PRAGMA на этом пути."""
+    from app.main import app
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("/healthz не должен трогать базы")
+
+    ctx = app.state.ctx
+    monkeypatch.setattr(ctx.users_db, "get_user_version", forbidden)
+    monkeypatch.setattr(ctx.music_db, "get_user_version", forbidden)
+    response = await client.get("/healthz")
+    assert response.status_code == 200
+
+
+async def test_readyz_reports_schema(client: httpx.AsyncClient):
+    """Глубокая проверка вынесена в /readyz: её дёргают вручную, а не HEALTHCHECK."""
+    response = await client.get("/readyz")
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"

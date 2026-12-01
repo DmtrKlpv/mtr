@@ -21,7 +21,7 @@ async def test_playlist_tracks_expose_album_id(web):
     for i in range(2):
         p = make_mp3(music / f"al{i}" / "t.mp3", seconds=0.2)
         tag_mp3(p, title=f"T{i}", artist="A", album=f"Alb{i}")
-    ipc.write_status(ipc.status_path(ctx.settings.data_dir), {"scan": {"status": "idle"}})
+    ipc.write_status(ipc.status_path(ctx.settings.ipc_dir), {"scan": {"status": "idle"}})
     from app.worker.runtime import WorkerRuntime
     await ipc.enqueue(ctx.music_db, "scan", {"mode": "full"})
     runtime = WorkerRuntime(ctx, poll_sec=0.01)
@@ -43,7 +43,7 @@ async def test_playlist_tracks_expose_album_id(web):
 
 async def test_supervisor_starts_worker_and_stop_leaves_no_orphans(settings):
     """Супервизор поднимает живой worker (heartbeat), а stop() его завершает."""
-    data = settings.data_dir
+    data = settings.ipc_dir
     supervisor = WorkerSupervisor(settings)
     await supervisor.start()
     pid = None
