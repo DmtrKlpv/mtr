@@ -38,8 +38,8 @@
 
 set -u
 
-INSTALLER_VERSION="1.0"
 APP_NAME="MTR Music Server"
+APP_VERSION=""          # своя версия у установщика не хранится — берётся из app/__init__.py
 DEFAULT_PORT=4533
 UNIT_NAME="mtr-music"
 SERVICE_NAME="S99mtr-music-server"
@@ -108,10 +108,32 @@ say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$c_bold$c_cyan" "$*" "$c_reset"; }
 ok()   { printf '  %s[ ок ]%s %s\n' "$c_grn" "$c_reset" "$*"; }
-warn() { printf '  %s[ !  ]%s %s\n' "$c_yel" "$c_reset" "$*"; }
+warn() { printf '  %s[!]%s %s\n' "$c_yel" "$c_reset" "$*"; }
 die()  { printf '\n%s[ошибка]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# --- версия -------------------------------------------------------------------
+# Установщик не носит собственную версию: он всегда показывает версию
+# приложения, которую ставит, — читаем её из app/__init__.py рядом со скриптом.
+app_version() {
+    av_file="$SRC_DIR/app/__init__.py"
+    av=""
+    if [ -f "$av_file" ]; then
+        av=$(awk -F'"' '/^__version__/{print $2; exit}' "$av_file" 2>/dev/null)
+        [ -n "$av" ] || av=$(awk -F"'" '/^__version__/{print $2; exit}' "$av_file" 2>/dev/null)
+    fi
+    [ -n "$av" ] || av="не определена"
+    printf '%s' "$av"
+}
+
+center() {
+    # $1 — текст, $2 — ширина: выравниваем по символам, а не на глаз
+    cn_text=$1
+    cn_pad=$(( (${2:-34} - ${#cn_text}) / 2 ))
+    [ "$cn_pad" -gt 0 ] || cn_pad=0
+    printf '%*s%s' "$cn_pad" "" "$cn_text"
+}
 
 # ============================================================================
 # Ввод
@@ -617,8 +639,11 @@ wipe_data() {
     if confirm "Сделать резервную копию перед удалением?" yes; then
         wd_ts=$(date +%Y%m%d-%H%M%S)
         BACKUP_PATH="${wd_dir}.bak.${wd_ts}"
-        cp -a "$wd_dir" "$BACKUP_PATH" 2>/dev/null || die "не удалось скопировать в $BACKUP_PATH"
-        ok "резервная копия: $BACKUP_PATH"
+        wd_size=$(du -sh "$wd_dir" 2>/dev/null | awk '{print $1}')
+        info "копирую БД:   $wd_dir"
+        info "            -> $BACKUP_PATH$( [ -n "$wd_size" ] && printf ' (%s)' "$wd_size" )"
+        cp -a "$wd_dir" "$BACKUP_PATH" 2>/dev/null || die "не удалось скопировать $wd_dir в $BACKUP_PATH"
+        ok "БД сохранена: $wd_dir -> $BACKUP_PATH"
     else
         if ! confirm "Удалить данные БЕЗ возможности восстановления?" no; then
             die "отменено пользователем"
@@ -1254,7 +1279,7 @@ report() {
     vi_rc=$1
     say ""
     say "=================================================================="
-    printf '%s %s%s\n' "$c_bold" "$APP_NAME" "$c_reset"
+    printf '%s %s %s%s\n' "$c_bold" "$APP_NAME" "v$APP_VERSION" "$c_reset"
     say "=================================================================="
     info "режим:      $MODE$( [ "$MODE" = native ] && printf ' (%s)' "$INIT_TYPE" )"
     info "код:        $APP_DIR"
@@ -1365,9 +1390,24 @@ need_root() {
 }
 
 banner() {
+    APP_VERSION=$(app_version)
     say ""
-    printf '%s%s%s\n' "$c_bold" "$APP_NAME — установщик (v$INSTALLER_VERSION)" "$c_reset"
-    say "================================================="
+    # Арт из трёх букв по 10 символов, между буквами по 2 пробела — итого 34.
+    printf '%s\n' "$c_cyan"
+    printf '%s\n' \
+"██      ██  ██████████  ██████████" \
+"██      ██  ██████████  ██████████" \
+"████  ████      ██      ██      ██" \
+"████  ████      ██      ██      ██" \
+"██  ██  ██      ██      ██████████" \
+"██  ██  ██      ██      ██████████" \
+"██      ██      ██      ██    ██  " \
+"██      ██      ██      ██    ██  " \
+"██      ██      ██      ██      ██" \
+"██      ██      ██      ██      ██"
+    printf '%s%s\n' "$c_dim" "$(center "версия $APP_VERSION")"
+    printf '%s\n\n' "$c_reset"
+    printf '%s%s%s\n' "$c_bold" "$APP_NAME" "$c_reset"
 }
 
 show_environment() {
