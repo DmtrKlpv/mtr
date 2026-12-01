@@ -107,9 +107,9 @@ fi
 say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$c_bold$c_cyan" "$*" "$c_reset"; }
-ok()   { printf '  %s[ ок ]%s %s\n' "$c_grn" "$c_reset" "$*"; }
-warn() { printf '  %s[!]%s %s\n' "$c_yel" "$c_reset" "$*"; }
-die()  { printf '\n%s[ошибка]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
+ok()   { printf '  %s[ок]%s %s\n' "$c_grn" "$c_reset" "$*"; }
+warn() { printf '  %s[warn]%s %s\n' "$c_yel" "$c_reset" "$*"; }
+die()  { printf '\n%s[err]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
