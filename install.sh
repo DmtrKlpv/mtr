@@ -108,9 +108,9 @@ fi
 say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$c_bold$c_cyan" "$*" "$c_reset"; }
-ok()   { printf '  %s[ ок ]%s %s\n' "$c_grn" "$c_reset" "$*"; }
-warn() { printf '  %s[!]%s %s\n' "$c_yel" "$c_reset" "$*"; }
-die()  { printf '\n%s[ошибка]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
+ok()   { printf '  %s[OK]%s %s\n' "$c_grn" "$c_reset" "$*"; }
+warn() { printf '  %s[WARN]%s %s\n' "$c_yel" "$c_reset" "$*"; }
+die()  { printf '\n%s[ERR]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -409,7 +409,7 @@ choose_music_dir() {
     done < "$VOL_FILE"
     [ -n "$md_default" ] || md_default="/"
 
-    printf '\n%s\n' "Подсказка: нужен каталог, где ЛЕЖИТ музыка (например /share/Music или /mnt/tank/media/music)."
+    printf '\n%s\n' ">> Подсказка: нужен каталог, где ЛЕЖИТ музыка (например /share/Music или /mnt/tank/media/music)."
     printf '%s\n' "           MTR только читает его: файлы, теги и обложки рядом с треками не меняются,"
     printf '%s\n' "           в Docker каталог монтируется как /music:ro. Путь абсолютный, пробелы допустимы."
     printf '%s\n' "           Каталог должен существовать — установщик его не создаёт."
@@ -1384,7 +1384,7 @@ report() {
         printf '  %sРезервная копия старых данных: %s%s\n' "$c_grn" "$BACKUP_PATH" "$c_reset"
         info "вернуть данные: остановить сервис и скопировать файлы обратно"
     fi
-    info "первый вход: страница создаст администратора, пароль нигде не хранится"
+    info "Первый вход: страница создаст администратора, пароль нигде не хранится"
     say ""
 }
 
