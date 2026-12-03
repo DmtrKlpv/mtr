@@ -129,11 +129,22 @@ banner_version() {
 }
 
 center() {
-    # $1 — текст, $2 — ширина. Центрируем по символам, а не на глаз.
-    text="$1"
-    pad=$(( (${2:-$BANNER_WIDTH} - ${#text}) / 2 ))
-    [ "$pad" -gt 0 ] || pad=0
-    printf '%*s%s' "$pad" "" "$text"
+    # $1 — текст, $2 — ширина. Считаем именно символы: в C-локали ${#x} и wc -m
+    # мерят байты, и кириллица уезжает влево. Для UTF-8 поправляем по числу
+    # не-ASCII байт (2 байта на кириллический символ).
+    cn_text=$1
+    cn_width=${2:-34}
+    cn_bytes=${#cn_text}
+    cn_len=$(printf '%s' "$cn_text" | LC_ALL=C.UTF-8 wc -m 2>/dev/null | tr -d ' \t')
+    case "$cn_len" in ''|*[!0-9]*) cn_len=0 ;; esac
+    if [ "$cn_len" = 0 ] || [ "$cn_len" = "$cn_bytes" ]; then
+        cn_na=$(printf '%s' "$cn_text" | LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' \t')
+        case "$cn_na" in ''|*[!0-9]*) cn_na=0 ;; esac
+        cn_len=$(( cn_bytes - cn_na / 2 ))
+    fi
+    cn_pad=$(( (cn_width - cn_len) / 2 ))
+    [ "$cn_pad" -gt 0 ] || cn_pad=0
+    printf '%*s%s' "$cn_pad" "" "$cn_text"
 }
 
 print_banner() {
@@ -144,17 +155,14 @@ print_banner() {
         accent=""; dim=""; off=""
     fi
     printf '\n%s\n' "$accent"
-    printf '%s\n' \
-"██      ██  ██████████  ██████████" \
-"██      ██  ██████████  ██████████" \
-"████  ████      ██      ██      ██" \
-"████  ████      ██      ██      ██" \
-"██  ██  ██      ██      ██████████" \
-"██  ██  ██      ██      ██████████" \
-"██      ██      ██      ██    ██  " \
-"██      ██      ██      ██    ██  " \
-"██      ██      ██      ██      ██" \
-"██      ██      ██      ██      ██"
+    # Арт: три буквы M T R по 10 колонок, между буквами ровно 2 пробела — всего 34.
+    art='██      ██  ██████████  ██████████
+███    ███      ██      ██      ██
+████  ████      ██      ██████████
+██  ██  ██      ██      ██  ██
+██      ██      ██      ██    ██
+██      ██      ██      ██      ██'
+    printf '%s\n' "$art"
     printf '%s' "$off$dim"
     printf '%s\n' "$(center "версия $version")"
     printf '%s\n\n' "$off"

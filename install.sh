@@ -107,10 +107,16 @@ fi
 # --- вывод ------------------------------------------------------------------
 say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
+# Ключ-значение в сводках: подпись выровнена по одной колонке
+kv()   { printf '  %-14s %s\n' "$1:" "$2"; }
 step() { printf '\n%s==> %s%s\n' "$c_bold$c_cyan" "$*" "$c_reset"; }
-ok()   { printf '  %s[OK]%s %s\n' "$c_grn" "$c_reset" "$*"; }
-warn() { printf '  %s[WARN]%s %s\n' "$c_yel" "$c_reset" "$*"; }
-die()  { printf '\n%s[ERR]%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
+ok()   { printf '  %s[OK] %s%s
+' "$c_grn" "$*" "$c_reset"; }
+warn() { printf '  %s[WARN] %s%s
+' "$c_yel" "$*" "$c_reset"; }
+die()  { printf '
+%s[ERR] %s%s
+' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -129,9 +135,20 @@ app_version() {
 }
 
 center() {
-    # $1 — текст, $2 — ширина: выравниваем по символам, а не на глаз
+    # $1 — текст, $2 — ширина. Считаем именно символы: в C-локали ${#x} и wc -m
+    # мерят байты, и кириллица уезжает влево. Для UTF-8 поправляем по числу
+    # не-ASCII байт (2 байта на кириллический символ).
     cn_text=$1
-    cn_pad=$(( (${2:-34} - ${#cn_text}) / 2 ))
+    cn_width=${2:-34}
+    cn_bytes=${#cn_text}
+    cn_len=$(printf '%s' "$cn_text" | LC_ALL=C.UTF-8 wc -m 2>/dev/null | tr -d ' \t')
+    case "$cn_len" in ''|*[!0-9]*) cn_len=0 ;; esac
+    if [ "$cn_len" = 0 ] || [ "$cn_len" = "$cn_bytes" ]; then
+        cn_na=$(printf '%s' "$cn_text" | LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' \t')
+        case "$cn_na" in ''|*[!0-9]*) cn_na=0 ;; esac
+        cn_len=$(( cn_bytes - cn_na / 2 ))
+    fi
+    cn_pad=$(( (cn_width - cn_len) / 2 ))
     [ "$cn_pad" -gt 0 ] || cn_pad=0
     printf '%*s%s' "$cn_pad" "" "$cn_text"
 }
@@ -409,10 +426,7 @@ choose_music_dir() {
     done < "$VOL_FILE"
     [ -n "$md_default" ] || md_default="/"
 
-    printf '\n%s\n' ">> Подсказка: нужен каталог, где ЛЕЖИТ музыка (например /share/Music или /mnt/tank/media/music)."
-    printf '%s\n' "           MTR только читает его: файлы, теги и обложки рядом с треками не меняются,"
-    printf '%s\n' "           в Docker каталог монтируется как /music:ro. Путь абсолютный, пробелы допустимы."
-    printf '%s\n' "           Каталог должен существовать — установщик его не создаёт."
+
 
     md_try=0
     while :; do
@@ -422,6 +436,10 @@ choose_music_dir() {
             die "каталог музыки не задан: укажите --music /путь/к/музыке (каталог должен существовать)"
         fi
         menu_choose "Каталог музыки (MTR_MUSIC_DIR; только чтение, файлы не изменяются)" "$VOL_FILE" "$md_default"
+        printf '\n%s\n' "         Нужен каталог, где ЛЕЖИТ музыка (например /share/Music или /mnt/tank/media/music)."
+        printf '%s\n' "           MTR только читает его: файлы, теги и обложки рядом с треками не меняются,"
+        printf '%s\n' "           в Docker каталог монтируется как /music:ro. Путь абсолютный, пробелы допустимы."
+        printf '%s\n' "           Каталог должен существовать — установщик его не создаёт."
         case "$REPLY" in
             /*) : ;;
             *) printf '    нужен абсолютный путь\n'; continue ;;
@@ -446,11 +464,11 @@ choose_data_dir() {
         break
     done < "$VOL_FILE"
 
-    printf '\n%s\n' "Подсказка: под состояние лучше отдельный том, SSD или USB-накопитель —"
-    printf '%s\n' "           тогда основной массив дисков остаётся спать."
 
     while :; do
         menu_choose "Каталог установки и состояния (MTR_DATA_DIR: БД, secret.key, обложки)" "$VOL_FILE" "$d_default"
+        printf '\n%s\n' "         Под состояние лучше отдельный том, SSD или USB-накопитель —"
+        printf '%s\n' "           тогда основной массив дисков остаётся спать."
         case "$REPLY" in
             /*) : ;;
             *) printf '    нужен абсолютный путь\n'; continue ;;
@@ -460,7 +478,7 @@ choose_data_dir() {
             if [ -f "$DATA_DIR/mtr_music.db" ] || [ -f "$DATA_DIR/secret.key" ]; then
                 warn "в $DATA_DIR уже есть данные MTR — они будут использованы"
             else
-                warn "каталог $DATA_DIR не пуст — сервер положит свои файлы рядом"
+                warn "каталог $DATA_DIR содержит данные — установка создаст папку $DATA_DIR/mtr-data"
             fi
         fi
         return 0
@@ -544,6 +562,14 @@ PYEOF
 # Существующая установка
 # ============================================================================
 
+# Каталог данных прошлой Docker-установки: берём из монтирования /data контейнера mtr-app.
+# Нужен, когда state-файла нет (ставили вручную), а чистая переустановка должна знать, что удалять.
+docker_data_dir() {
+    have docker || return 1
+    docker inspect mtr-app \
+        --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' 2>/dev/null
+}
+
 detect_existing() {
     PREV_FOUND=0
     PREV_DOCKER=0
@@ -622,10 +648,10 @@ detect_existing() {
 show_existing() {
     step "Найдена предыдущая установка"
     [ -n "$PREV_MODE" ]     && info "режим:          $PREV_MODE"
-    [ -n "$PREV_APP_DIR" ]  && info "код:            $PREV_APP_DIR"
-    [ -n "$PREV_DATA_DIR" ] && info "данные:         $PREV_DATA_DIR"
-    [ -n "$PREV_MUSIC_DIR" ] && info "библиотека:     $PREV_MUSIC_DIR"
-    [ -n "$PREV_PORT" ]     && info "порт:           $PREV_PORT"
+    [ -n "$PREV_APP_DIR" ]  && info "Код:            $PREV_APP_DIR"
+    [ -n "$PREV_DATA_DIR" ] && info "Данные:         $PREV_DATA_DIR"
+    [ -n "$PREV_MUSIC_DIR" ] && info "Библиотека:     $PREV_MUSIC_DIR"
+    [ -n "$PREV_PORT" ]     && info "Порт:           $PREV_PORT"
     [ "$PREV_DOCKER" = 1 ]  && info "контейнер:      mtr-app (docker)"
     [ "$PREV_SYSTEMD" = 1 ] && info "служба:         $UNIT_NAME.service (systemd)"
     [ -n "$PREV_SYSV" ]     && info "служба:         $PREV_SYSV"
@@ -636,15 +662,15 @@ show_existing() {
 choose_scenario() {
     while :; do
         printf '\n  Что делаем?\n'
-        printf '    1) Обновить, сохранив базы и настройки %s(рекомендуется)%s\n' "$c_dim" "$c_reset"
-        printf '    2) Чистая переустановка: базы удалить\n'
-        printf '    3) Установить в другое место / сменить пути и режим\n'
-        printf '    4) Выйти\n'
+        printf '  %2d) Обновить, сохранив базы и настройки %s(рекомендуется)%s\n' 1 "$c_dim" "$c_reset"
+        printf '  %2d) Чистая переустановка, данные удалить\n' 2
+        printf '  %2d) Установить в другое место / сменить пути и режим\n' 3
+        printf '  %2d) Выйти\n' 4
         if [ "$ASSUME_YES" = 1 ]; then
             sc_ans=1
             printf '  Выбор [1-4]: %s\n' "$sc_ans"
         else
-            printf '  Выбор [1-4]: '
+            printf '  Выбор [1-4] (Enter — 1): '
             IFS= read -r sc_ans || sc_ans=""
             [ -n "$sc_ans" ] || sc_ans=1
         fi
@@ -683,6 +709,12 @@ is_safe_target() {
 
 wipe_data() {
     wd_dir=$1
+    # Пустой путь раньше приводил к «mkdir: can't create directory ''» — проверяем до любых действий.
+    [ -n "$wd_dir" ] || die "каталог данных не определён — очистка отменена, данные не тронуты"
+    case "$wd_dir" in
+        /*) : ;;
+        *)  die "каталог данных должен быть абсолютным путём, а получено «$wd_dir»" ;;
+    esac
     if [ ! -d "$wd_dir" ]; then
         mkdir -p "$wd_dir" || die "не удалось создать $wd_dir"
         return 0
@@ -704,7 +736,7 @@ wipe_data() {
         cp -a "$wd_dir" "$BACKUP_PATH" 2>/dev/null || die "не удалось скопировать $wd_dir в $BACKUP_PATH"
         ok "БД сохранена: $wd_dir -> $BACKUP_PATH"
     else
-        if ! confirm "Удалить данные БЕЗ возможности восстановления?" no; then
+        if ! confirm "Удалить данные без возможности восстановления?" no; then
             die "отменено пользователем"
         fi
         BACKUP_PATH=""
@@ -723,15 +755,28 @@ choose_mode() {
 
     while :; do
         printf '\n  Режим развёртывания:\n'
-        printf '    1) Docker (рекомендуется для TrueNAS, Linux, NAS от 4 ГБ RAM) — %s\n' "$mdv_docker_note"
-        printf '    2) Нативно, без Docker (рекомендуется для 1–2 ГБ RAM и проприетарных NAS)\n'
+        printf '  %2d) Docker (рекомендуется для TrueNAS, Linux, NAS от 4 ГБ RAM) — %s\n' 1 "$mdv_docker_note"
+        printf '  %2d) Нативно, без Docker (рекомендуется для 1–2 ГБ RAM и проприетарных NAS)\n' 2
+        if [ "$PREV_DOCKER" = 1 ] && [ "$SCENARIO" = clean ]; then
+            info "сейчас установлен Docker-контейнер mtr-app: можно остаться на Docker или перейти на нативный режим"
+            info "при переходе контейнер mtr-app удаляется, базы и настройки в $DATA_DIR остаются на месте"
+        fi
+        if [ "$RAM_MB" -gt 0 ] 2>/dev/null && [ "$RAM_MB" -le 2048 ]; then
+            info "RAM ${RAM_MB} МБ: для нативного режима будет включён MTR_LOW_MEM=1"
+        fi
+        # DEF_MODE хранит имя режима, в меню — номера: переводим, иначе «нет такого пункта».
+        case "$DEF_MODE" in
+            docker) mdv_def=1 ;;
+            native) mdv_def=2 ;;
+            *)      mdv_def=1 ;;
+        esac
         if [ "$ASSUME_YES" = 1 ]; then
-            mdv_ans=$DEF_MODE
+            mdv_ans=$mdv_def
             printf '  Выбор [1-2]: %s\n' "$mdv_ans"
         else
-            printf '  Выбор [1-2] (Enter — %s): ' "$DEF_MODE"
+            printf '  Выбор [1-2] (Enter — %s): ' "$mdv_def"
             IFS= read -r mdv_ans || mdv_ans=""
-            [ -n "$mdv_ans" ] || mdv_ans=$DEF_MODE
+            [ -n "$mdv_ans" ] || mdv_ans=$mdv_def
         fi
         case "$mdv_ans" in
             1) MODE=docker ;;
@@ -1190,6 +1235,12 @@ sync_code() {
 
 install_native() {
     step "Нативная установка"
+    # Переезд с Docker на нативный режим: контейнер больше не нужен, данные лежат в $DATA_DIR.
+    if [ "$PREV_DOCKER" = 1 ] && have docker; then
+        info "удаляем контейнер mtr-app: дальше сервер работает нативно"
+        docker rm -f mtr-app >/dev/null 2>&1 || true
+        ok "контейнер mtr-app удалён (образ и данные в $DATA_DIR не тронуты)"
+    fi
     pick_python
     install_system_packages
     prepare_python_env
@@ -1340,12 +1391,17 @@ report() {
     say "=================================================================="
     printf '%s %s %s%s\n' "$c_bold" "$APP_NAME" "v$APP_VERSION" "$c_reset"
     say "=================================================================="
-    info "режим:      $MODE$( [ "$MODE" = native ] && printf ' (%s)' "$INIT_TYPE" )"
-    info "код:        $APP_DIR"
-    info "данные:     $DATA_DIR"
-    info "музыка:     $MUSIC_DIR (только чтение)"
-    info "порт:       $PORT"
-    info "MTR_LOW_MEM=$LOW_MEM   RAM: ${RAM_MB} МБ   NAS: $NAS_NAME ($ARCH)"
+    kv "сценарий"      "$SCENARIO"
+    kv "режим"         "$MODE$( [ "$MODE" = native ] && printf ' (%s)' "$INIT_TYPE" )"
+    kv "инициализация" "$INIT_TYPE"
+    kv "код"           "$APP_DIR"
+    kv "данные"        "$DATA_DIR"
+    kv "музыка"        "$MUSIC_DIR (только чтение)"
+    kv "порт"          "$PORT"
+    kv "MTR_LOW_MEM"   "$LOW_MEM"
+    kv "источники"     "$SRC_DIR"
+    if [ "$MODE" = docker ]; then kv "docker" "$COMPOSE_CMD"; fi
+    kv "система"       "$OS_PRETTY ($ARCH, $NAS_NAME, ${RAM_MB} МБ)"
     say ""
     if [ "$vi_rc" = 1 ]; then
         printf '  %sСервер не ответил — смотрите лог выше.%s\n' "$c_yel" "$c_reset"
@@ -1394,13 +1450,14 @@ report() {
 
 confirm_summary() {
     step "Итог"
-    info "режим развёртывания: $MODE"
-    info "код:                 $APP_DIR"
-    info "музыка:              $MUSIC_DIR (только чтение)"
-    info "данные:              $DATA_DIR"
-    info "порт:                $PORT"
-    info "MTR_LOW_MEM:         $LOW_MEM"
-    if [ -n "$BACKUP_PATH" ]; then info "резервная копия:     $BACKUP_PATH"; fi
+    kv "сценарий"      "$SCENARIO"
+    kv "режим"         "$MODE$( [ "$MODE" = native ] && printf ' (%s)' "$INIT_TYPE" )"
+    kv "код"           "$APP_DIR"
+    kv "музыка"        "$MUSIC_DIR (только чтение)"
+    kv "данные"        "$DATA_DIR"
+    kv "порт"          "$PORT"
+    kv "MTR_LOW_MEM"   "$LOW_MEM"
+    if [ -n "$BACKUP_PATH" ]; then kv "резервная копия" "$BACKUP_PATH"; fi
     say ""
     if ! confirm "Начинаем установку?" yes; then
         die "отменено пользователем"
@@ -1451,22 +1508,19 @@ need_root() {
 banner() {
     APP_VERSION=$(app_version)
     say ""
-    # Арт из трёх букв по 10 символов, между буквами по 2 пробела — итого 34.
+    # Арт: три буквы M T R по 10 колонок, между буквами ровно 2 пробела — всего 34.
+    MTR_ART='██      ██  ██████████  ██████████
+███    ███      ██      ██      ██
+████  ████      ██      ██████████
+██  ██  ██      ██      ██  ██
+██      ██      ██      ██    ██
+██      ██      ██      ██      ██'
+    # Сначала имя продукта, под ним арт, под артом — версия приложения.
+    printf '%s%s%s\n' "$c_bold" "$APP_NAME" "$c_reset"
     printf '%s\n' "$c_cyan"
-    printf '%s\n' \
-"██      ██  ██████████  ██████████" \
-"██      ██  ██████████  ██████████" \
-"████  ████      ██      ██      ██" \
-"████  ████      ██      ██      ██" \
-"██  ██  ██      ██      ██████████" \
-"██  ██  ██      ██      ██████████" \
-"██      ██      ██      ██    ██  " \
-"██      ██      ██      ██    ██  " \
-"██      ██      ██      ██      ██" \
-"██      ██      ██      ██      ██"
+    printf '%s\n' "$MTR_ART"
     printf '%s%s\n' "$c_dim" "$(center "версия $APP_VERSION")"
     printf '%s\n\n' "$c_reset"
-    printf '%s%s%s\n' "$c_bold" "$APP_NAME" "$c_reset"
 }
 
 show_environment() {
@@ -1521,13 +1575,17 @@ main() {
             [ "$PREV_FOUND" = 1 ] || die "сценарий $SCENARIO требует существующей установки"
             apply_previous_state
             stop_previous_service
+            # Прошлый режим мог стать недоступным (Docker снесли) — тогда спрашиваем заново.
+            if [ "$MODE" = docker ] && [ "$HAVE_DOCKER" != 1 ]; then
+                warn "прошлый режим — docker, но Docker недоступен: выбор режима заново"
+                MODE=""
+                DEF_MODE=native
+            fi
             if [ "$SCENARIO" = clean ]; then
-                step "Чистая переустановка"
-                wipe_data "$DATA_DIR"
-            else
-                step "Обновление с сохранением данных"
-                [ -d "$DATA_DIR" ] || mkdir -p "$DATA_DIR"
-                ok "данные сохраняются: $DATA_DIR"
+                # Режим спросим заново, когда пути уже известны: контейнер прошлой установки
+                # может быть заменён нативным режимом (и наоборот).
+                MODE=""
+                DEF_MODE=${PREV_MODE:-}
             fi
             ;;
         move)
@@ -1541,6 +1599,21 @@ main() {
         choose_music_dir
     fi
     if [ -z "${DATA_DIR:-}" ]; then
+        # state-файла может не быть (ставили вручную) — каталог данных виден в монтировании контейнера
+        dd_prev=$(docker_data_dir 2>/dev/null) || dd_prev=""
+        if [ -n "$dd_prev" ]; then
+            DATA_DIR=$dd_prev
+            info "каталог данных прошлой установки: $DATA_DIR"
+        fi
+    fi
+    if [ -z "${DATA_DIR:-}" ]; then
+        if [ "$SCENARIO" = clean ] || [ "$SCENARIO" = keep ]; then
+            step "Каталог данных"
+            warn "прежний каталог данных определить не удалось"
+            info "укажите его вручную: чистая переустановка удаляет базы именно там"
+            # Без --data не подставляем случайный том: чистка удалит чужие файлы.
+            [ "$ASSUME_YES" = 1 ] && die "каталог данных не определён — передайте --data /путь/к/данным"
+        fi
         choose_data_dir
     fi
 
@@ -1560,6 +1633,17 @@ main() {
     if [ -n "$DATA_DIR" ] && path_under "$DATA_DIR" "$MUSIC_DIR"; then
         warn "каталог состояния $DATA_DIR лежит внутри каталога музыки — сканер увидит БД и обложки как треки"
     fi
+
+    # --- данные: удалить или сохранить (пути к этому моменту уже известны) -------------------
+    if [ "$SCENARIO" = clean ]; then
+        step "Чистая переустановка"
+        wipe_data "$DATA_DIR"
+    elif [ "$SCENARIO" = keep ]; then
+        step "Обновление с сохранением данных"
+        [ -d "$DATA_DIR" ] || mkdir -p "$DATA_DIR"
+        ok "данные сохраняются: $DATA_DIR"
+    fi
+
     if [ -z "${APP_DIR:-}" ]; then
         APP_DIR=$SRC_DIR
         if [ "$SCENARIO" = move ] && [ -n "$PREV_APP_DIR" ] && [ "$PREV_APP_DIR" = "$SRC_DIR" ]; then
@@ -1582,10 +1666,18 @@ main() {
     fi
 
     if [ -z "${MODE:-}" ]; then
-        if [ "$HAVE_DOCKER" = 1 ] && [ "$RAM_MB" -gt 2048 ] 2>/dev/null; then
-            DEF_MODE=docker
-        else
+        DEF_MODE=docker
+        if [ "$HAVE_DOCKER" != 1 ] || { [ "$RAM_MB" -gt 0 ] 2>/dev/null && [ "$RAM_MB" -le 2048 ]; }; then
             DEF_MODE=native
+        fi
+        # При чистой переустановке сохраняем прошлый режим как предлагаемый по умолчанию,
+        # но нативный режим остаётся доступным выбором — и при малой RAM предлагается он.
+        if [ "$SCENARIO" = clean ] && [ -n "${PREV_MODE:-}" ]; then
+            DEF_MODE=$PREV_MODE
+            if [ "$RAM_MB" -gt 0 ] 2>/dev/null && [ "$RAM_MB" -le 2048 ]; then
+                DEF_MODE=native
+                warn "RAM ${RAM_MB} МБ — по умолчанию предлагается нативный режим (без Docker)"
+            fi
         fi
         choose_mode
     fi

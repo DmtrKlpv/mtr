@@ -20,10 +20,17 @@
   `(with …)`, `(prod. …)`, а также без ` feat. …` в конце без скобок.
 * :func:`normalize_filename` — имя файла без расширения, ведущего номера трека,
   скобок и разделителей вроде `_`.
+* :func:`title_keys` — ключи названия: как есть и без ведущего номера трека.
+  У файлов без тегов `title` равен имени файла («13 - Numb»), и без второго
+  ключа запись «Numb» из плейлиста не находилась вообще.
+* :func:`_tokens` — слова названия и имени файла для нечёткого поиска: последний
+  шаг, когда ни путь, ни имя файла, ни название не совпали дословно.
 
 Главное правило: совпадения по этим правилам **приблизительные**. Поэтому
-:meth:`TrackIndex.suggest` только предлагает варианты, а вызывающая сторона
-обязана показывать их пользователю на выбор и никогда не подставлять молча.
+:meth:`TrackIndex.suggest` возвращает варианты с метками, а вызывающая сторона
+решает, что делать: единственный вариант подставляется автоматически (иначе
+плейлист на сотню «похожих» строк невозможно собрать руками), несколько —
+показываются пользователю на выбор.
 """
 
 from __future__ import annotations
@@ -62,6 +69,7 @@ _LEADING_TRACK_NO = re.compile(r"^\s*\d{1,3}\s*[-–—.)\]]?\s+")
 
 _PUNCT = re.compile(r"[.,;:!?'\"«»“”()\[\]{}]+")
 _SPACES = re.compile(r"\s+")
+_FIELD_SEP = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[|/]\s*")
 
 
 def _clean(text: str) -> str:
@@ -173,6 +181,38 @@ def normalize_filename(name: str) -> list[str]:
     return out
 
 
+def title_keys(value: str | None) -> list[str]:
+    """Ключи названия для индекса: как есть и без ведущего номера трека.
+
+    Файлы без тегов попадают в базу с ``title``, равным имени файла:
+    ``"13 - Numb.flac"`` → ``title="13 - Numb"``. Запись плейлиста при этом
+    называется «Numb», и без второго ключа пара не находилась ни по названию,
+    ни по файлу (в плейлисте имя могло быть любым). Первый ключ — точный,
+    второй — тот же трек без номера.
+    """
+    key = base_title(value)
+    if not key:
+        return []
+    # _clean оставляет дефис, поэтому «13 - Numb» приходит как «13 - numb»:
+    # отрезаем номер вместе с разделителем.
+    bare = re.sub(r"^\d{1,3}\s*[-\u2013\u2014.)\]]?\s*", "", key).strip()
+    if bare and bare != key:
+        return [key, bare]
+    return [key]
+
+
+# Слова короче трёх букв («a», «of», «the») для нечёткого поиска бесполезны:
+# они есть почти в каждом названии и дают тысячи ложных пар.
+_MIN_TOKEN_LEN = 3
+
+
+def _tokens(value: str | None) -> frozenset[str]:
+    """Слова для нечёткого поиска: нижний регистр, без пунктуации, от 3 букв."""
+    if not value:
+        return frozenset()
+    return frozenset(t for t in _clean(value).split() if len(t) >= _MIN_TOKEN_LEN)
+
+
 # Индекс библиотеки
 # Метка варианта: её видит пользователь в списке выбора.
 MATCH_BY_TITLE_ARTIST = "title_artist"
@@ -180,6 +220,7 @@ MATCH_BY_TITLE_BASE = "title_base"
 MATCH_BY_FILENAME = "filename_norm"
 MATCH_BY_FILENAME_EXACT = "filename"
 MATCH_BY_TITLE_EXACT = "title"
+MATCH_BY_TOKENS = "tokens"
 
 MATCH_LABELS = {
     MATCH_BY_TITLE_ARTIST: "по названию и первому артисту",
@@ -187,6 +228,7 @@ MATCH_LABELS = {
     MATCH_BY_FILENAME: "по имени файла",
     MATCH_BY_FILENAME_EXACT: "по имени файла (точно)",
     MATCH_BY_TITLE_EXACT: "по названию (точно)",
+    MATCH_BY_TOKENS: "по словам названия",
 }
 
 
@@ -201,6 +243,7 @@ class TrackIndex:
 
     by_title: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_filename: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    by_token: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     size: int = 0
 
     @classmethod
@@ -215,11 +258,49 @@ class TrackIndex:
 
     def _add(self, row: dict[str, Any]) -> None:
         self.size += 1
-        key = base_title(row.get("title"))
-        if key:
+        keys = title_keys(row.get("title"))
+        variants = normalize_filename(str(row.get("filename") or row.get("path") or ""))
+        for key in keys:
             self.by_title.setdefault(key, []).append(row)
-        for variant in normalize_filename(str(row.get("filename") or row.get("path") or "")):
+        for variant in variants:
             self.by_filename.setdefault(variant, []).append(row)
+        # Один и тот же трек по разным токенам попадает в разные списки — это нормально:
+        # suggest() считает попадания по id и отбрасывает дубликаты.
+        for token in _tokens(" ".join(keys + variants)):
+            self.by_token.setdefault(token, []).append(row)
+
+    def _token_hits(
+        self, query: frozenset[str], skip: set[int], artist_tokens: frozenset[str]
+    ) -> list[tuple[int, dict[str, Any], int]]:
+        """Треки, в названии или имени файла которых есть слова запроса.
+
+        Одно-два слова требуем целиком, длинные названия — на 70%: опечатка в
+        одном слове не должна превращать запись в «не найдено». Совпадение по
+        исполнителю поднимает вариант выше прочих с тем же набором слов.
+        """
+        if not query:
+            return []
+        need = len(query) if len(query) <= 2 else -(-len(query) * 7 // 10)
+        hits: dict[int, int] = {}
+        rows: dict[int, dict[str, Any]] = {}
+        for token in query:
+            for row in self.by_token.get(token, ()):
+                track_id = int(row.get("id") or 0)
+                if not track_id or track_id in skip:
+                    continue
+                rows[track_id] = row
+                hits[track_id] = hits.get(track_id, 0) + 1
+        found: list[tuple[int, dict[str, Any], int]] = []
+        for track_id, count in hits.items():
+            if count < need:
+                continue
+            row = rows[track_id]
+            score = count * 2
+            if artist_tokens & _tokens(str(row.get("artist") or "")):
+                score += 3
+            found.append((track_id, row, score))
+        found.sort(key=lambda item: (-item[2], str(item[1].get("path") or "")))
+        return found
 
     def suggest(
         self,
@@ -233,7 +314,8 @@ class TrackIndex:
         """Варианты трека для записи плейлиста, в порядке убывания точности.
 
         Возвращает пары (трек, метка совпадения). Пустой список — вариантов нет.
-        Ничего не выбирает сама: решение за пользователем.
+        Сама ничего не выбирает: решение за вызывающей стороной, но если вариант
+        ровно один, подставлять его можно — других кандидатов нет.
         """
         if limit <= 0:
             return []
@@ -261,16 +343,69 @@ class TrackIndex:
             for row in self.by_title.get(wanted_title, ()):
                 add(row, MATCH_BY_TITLE_BASE)
 
+        # 2b. «Исполнитель - Название» прямо в названии записи.
+        #     В m3u название часто пишут вместе с исполнителем («Linkin Park - Numb»), а в базе файл
+        #     без тегов лежит как «13 - Numb» (ключи «13 - numb» и «numb»). Целиком такое название
+        #     в индексе не встречается, поэтому пробуем ещё и половины после разделителя.
+        if wanted_title and _FIELD_SEP.search(wanted_title):
+            for piece in _FIELD_SEP.split(wanted_title):
+                piece = piece.strip()
+                if not piece or piece == wanted_title:
+                    continue
+                for key in title_keys(piece):
+                    for row in self.by_title.get(key, ()):
+                        add(row, MATCH_BY_TITLE_BASE)
+
         # 3. Нормализованное имя файла из пути плейлиста.
         if filename:
             for variant in normalize_filename(filename):
                 for row in self.by_filename.get(variant, ()):
                     add(row, MATCH_BY_FILENAME)
 
+        # 4. Слова названия и имени файла — когда дословно не совпало ничего.
+        #    Сюда попадает, например, «Linkin Park - Numb» при файле «13 - Numb.flac»
+        #    без тегов: слово «numb» есть и там, и там.
+        token_score: dict[int, int] = {}
+        wanted_tokens = _tokens(wanted_title)
+        artist_tokens: frozenset[str] = frozenset()
+        for variant in artists:
+            artist_tokens |= _tokens(variant)
+
+        query_sets: list[frozenset[str]] = []
+        if wanted_tokens:
+            query_sets.append(wanted_tokens)
+            # Название записано вместе с исполнителем («Linkin Park Numb»), а
+            # исполнитель в поле artist: сравниваем ещё и остаток без его слов.
+            rest = wanted_tokens - artist_tokens
+            if rest and rest != wanted_tokens:
+                query_sets.append(rest)
+        if filename:
+            for variant in normalize_filename(filename):
+                toks = _tokens(variant)
+                if toks and toks not in query_sets:
+                    query_sets.append(toks)
+
+        for query in query_sets:
+            statement = self._token_hits(query, skip | set(seen), artist_tokens)
+            if not statement:
+                continue
+            for track_id, row, score in statement:
+                add(row, MATCH_BY_TOKENS)
+                if track_id in seen:
+                    token_score[track_id] = score
+            break
+
+        rank = {
+            MATCH_BY_TITLE_ARTIST: 0,
+            MATCH_BY_TITLE_BASE: 1,
+            MATCH_BY_FILENAME: 2,
+            MATCH_BY_TOKENS: 3,
+        }
         ordered = sorted(
             seen.values(),
             key=lambda pair: (
-                (MATCH_BY_TITLE_ARTIST, MATCH_BY_TITLE_BASE, MATCH_BY_FILENAME).index(pair[1]),
+                rank.get(pair[1], 9),
+                -token_score.get(int(pair[0].get("id") or 0), 0),
                 str(pair[0].get("path") or ""),
             ),
         )
